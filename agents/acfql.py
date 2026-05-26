@@ -1,4 +1,6 @@
 import copy
+import os
+import pickle as pkl
 from typing import Any
 
 import flax
@@ -6,10 +8,93 @@ import jax
 import jax.numpy as jnp
 import ml_collections
 import optax
+import requests
+from tqdm import tqdm
 
 from utils.encoders import encoder_modules
 from utils.flax_utils import ModuleDict, TrainState, nonpytree_field
 from utils.networks import ActorVectorField, Value
+
+
+def _random_crop(img, rng, padding):
+    crop_from = jax.random.randint(rng, (2,), 0, 2 * padding + 1)
+    crop_from = jnp.concatenate([crop_from, jnp.zeros((1,), dtype=jnp.int32)])
+    padded_img = jnp.pad(img, ((padding, padding), (padding, padding), (0, 0)), mode='edge')
+    return jax.lax.dynamic_slice(padded_img, crop_from, img.shape)
+
+
+def _batched_random_crop(imgs, rng, padding):
+    rngs = jax.random.split(rng, imgs.shape[0])
+    return jax.vmap(lambda img, key: _random_crop(img, key, padding))(imgs, rngs)
+
+
+def _augment_actor_observations(observations, rng, padding, apply_prob):
+    if padding <= 0 or observations.ndim != 4:
+        return observations
+
+    should_apply = jax.random.uniform(rng, shape=()) <= apply_prob
+    return jax.lax.cond(
+        should_apply,
+        observations,
+        lambda obs: _batched_random_crop(obs, rng, padding),
+        observations,
+        lambda obs: obs,
+    )
+
+
+def load_resnet10_params(params, public=True):
+    """Load SERL ImageNet-1K ResNet-10 params into QC encoder params."""
+    file_name = 'resnet10_params.pkl'
+    if not public:
+        with open(file_name, 'rb') as f:
+            encoder_params = pkl.load(f)
+    else:
+        file_path = os.path.expanduser('~/.serl/')
+        os.makedirs(file_path, exist_ok=True)
+        file_path = os.path.join(file_path, file_name)
+        if os.path.exists(file_path):
+            print(f"The ResNet-10 weights already exist at '{file_path}'.")
+        else:
+            url = f'https://github.com/rail-berkeley/serl/releases/download/resnet10/{file_name}'
+            print(f'Downloading file from {url}')
+            response = requests.get(url, stream=True)
+            response.raise_for_status()
+            total_size = int(response.headers.get('content-length', 0))
+            progress = tqdm(total=total_size, unit='iB', unit_scale=True)
+            with open(file_path, 'wb') as f:
+                for data in response.iter_content(1024):
+                    progress.update(len(data))
+                    f.write(data)
+            progress.close()
+            if total_size != 0 and progress.n != total_size:
+                raise RuntimeError('ResNet-10 download did not complete.')
+            print('Download complete!')
+
+        with open(file_path, 'rb') as f:
+            encoder_params = pkl.load(f)
+
+    param_count = sum(x.size for x in jax.tree_util.tree_leaves(encoder_params))
+    print(f'Loaded {param_count / 1e6}M parameters from ResNet-10 pretrained on ImageNet-1K')
+
+    for module_name in (
+        'modules_critic',
+        'modules_actor_bc_flow',
+        'modules_actor_onestep_flow',
+        'modules_actor_bc_flow_encoder',
+    ):
+        if module_name not in params:
+            continue
+        module_params = params[module_name]
+        new_encoder_params = module_params.get('encoder', module_params)
+        if 'pretrained_encoder' in new_encoder_params:
+            new_encoder_params = new_encoder_params['pretrained_encoder']
+        for key in new_encoder_params:
+            if key in encoder_params:
+                new_encoder_params[key] = encoder_params[key]
+                print(f'replaced {module_name}/{key} with pretrained ResNet-10 params')
+
+    return params
+
 
 class ACFQLAgent(flax.struct.PyTreeNode):
     """Flow Q-learning (FQL) agent with action chunking. 
@@ -58,7 +143,13 @@ class ACFQLAgent(flax.struct.PyTreeNode):
         else:
             batch_actions = batch["actions"][..., 0, :] # take the first one
         batch_size, action_dim = batch_actions.shape
-        rng, x_rng, t_rng = jax.random.split(rng, 3)
+        rng, x_rng, t_rng, aug_rng = jax.random.split(rng, 4)
+        actor_observations = _augment_actor_observations(
+            batch['observations'],
+            aug_rng,
+            self.config['image_aug_padding'],
+            self.config['image_aug_prob'],
+        )
 
         # BC flow loss.
         x_0 = jax.random.normal(x_rng, (batch_size, action_dim))
@@ -67,7 +158,7 @@ class ACFQLAgent(flax.struct.PyTreeNode):
         x_t = (1 - t) * x_0 + t * x_1
         vel = x_1 - x_0
 
-        pred = self.network.select('actor_bc_flow')(batch['observations'], x_t, t, params=grad_params)
+        pred = self.network.select('actor_bc_flow')(actor_observations, x_t, t, params=grad_params)
 
         # only bc on the valid chunk indices
         if self.config["action_chunking"]:
@@ -84,8 +175,8 @@ class ACFQLAgent(flax.struct.PyTreeNode):
             # Distillation loss.
             rng, noise_rng = jax.random.split(rng)
             noises = jax.random.normal(noise_rng, (batch_size, action_dim))
-            target_flow_actions = self.compute_flow_actions(batch['observations'], noises=noises)
-            actor_actions = self.network.select('actor_onestep_flow')(batch['observations'], noises, params=grad_params)
+            target_flow_actions = self.compute_flow_actions(actor_observations, noises=noises)
+            actor_actions = self.network.select('actor_onestep_flow')(actor_observations, noises, params=grad_params)
             distill_loss = jnp.mean((actor_actions - target_flow_actions) ** 2)
             
             # Q loss.
@@ -187,7 +278,12 @@ class ACFQLAgent(flax.struct.PyTreeNode):
                     self.config["actor_num_samples"], action_dim
                 ),
             )
-            observations = jnp.repeat(observations[..., None, :], self.config["actor_num_samples"], axis=-2)
+            sample_axis = len(observations.shape[: -len(self.config['ob_dims'])])
+            observations = jnp.repeat(
+                jnp.expand_dims(observations, axis=sample_axis),
+                self.config["actor_num_samples"],
+                axis=sample_axis,
+            )
             actions = self.compute_flow_actions(observations, noises)
             actions = jnp.clip(actions, -1, 1)
             if self.config["q_agg"] == "mean":
@@ -242,7 +338,10 @@ class ACFQLAgent(flax.struct.PyTreeNode):
         rng, init_rng = jax.random.split(rng, 2)
 
         ex_times = ex_actions[..., :1]
-        ob_dims = ex_observations.shape
+        if ex_actions.ndim > 1 and ex_observations.shape[0] == ex_actions.shape[0]:
+            ob_dims = ex_observations.shape[1:]
+        else:
+            ob_dims = ex_observations.shape
         action_dim = ex_actions.shape[-1]
         if config["action_chunking"]:
             full_actions = jnp.concatenate([ex_actions] * config["horizon_length"], axis=-1)
@@ -254,9 +353,12 @@ class ACFQLAgent(flax.struct.PyTreeNode):
         encoders = dict()
         if config['encoder'] is not None:
             encoder_module = encoder_modules[config['encoder']]
-            encoders['critic'] = encoder_module()
-            encoders['actor_bc_flow'] = encoder_module()
-            encoders['actor_onestep_flow'] = encoder_module()
+            encoder_kwargs = {}
+            if config['encoder'] == 'resnet10_pretrained':
+                encoder_kwargs['freeze_backbone'] = config['freeze_pretrained_encoder']
+            encoders['critic'] = encoder_module(**encoder_kwargs)
+            encoders['actor_bc_flow'] = encoder_module(**encoder_kwargs)
+            encoders['actor_onestep_flow'] = encoder_module(**encoder_kwargs)
 
         # Define networks.
         critic_def = Value(
@@ -299,12 +401,11 @@ class ACFQLAgent(flax.struct.PyTreeNode):
             network_tx = optax.adamw(learning_rate=config['lr'], weight_decay=config["weight_decay"])
         else:
             network_tx = optax.adam(learning_rate=config['lr'])
-        network_params = network_def.init(init_rng, **network_args)['params']
+        network_params = flax.core.unfreeze(network_def.init(init_rng, **network_args)['params'])
+        if config['encoder'] == 'resnet10_pretrained':
+            network_params = load_resnet10_params(network_params, public=config['resnet10_public_weights'])
+        network_params['modules_target_critic'] = copy.deepcopy(network_params['modules_critic'])
         network = TrainState.create(network_def, network_params, tx=network_tx)
-
-        params = network.params
-
-        params[f'modules_target_critic'] = params[f'modules_critic']
 
         config['ob_dims'] = ob_dims
         config['action_dim'] = action_dim
@@ -339,6 +440,10 @@ def get_config():
             actor_num_samples=32,  # for actor_type="best-of-n" only
             use_fourier_features=False,
             fourier_feature_dim=64,
+            resnet10_public_weights=True,
+            freeze_pretrained_encoder=False,
+            image_aug_padding=0,
+            image_aug_prob=1.0,
             weight_decay=0.,
         )
     )

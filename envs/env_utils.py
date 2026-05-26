@@ -88,7 +88,21 @@ class FrameStackWrapper(gymnasium.Wrapper):
         return self.get_observation(), reward, terminated, truncated, info
 
 
-def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
+def make_env_and_datasets(
+    env_name,
+    frame_stack=None,
+    action_clip_eps=1e-5,
+    robotwin_data_path=None,
+    robotwin_task_config='idql_lowrand',
+    robotwin_root='RoboTwin',
+    robotwin_image_keys=None,
+    robotwin_camera_names=None,
+    robotwin_action_key=None,
+    robotwin_reward_key=None,
+    robotwin_success_key=None,
+    robotwin_image_size=128,
+    robotwin_limit_episodes=None,
+):
     """Make offline RL environment and datasets.
 
     Args:
@@ -100,7 +114,23 @@ def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
         A tuple of the environment, evaluation environment, training dataset, and validation dataset.
     """
 
-    if 'singletask' in env_name:
+    if env_name.startswith('robotwin'):
+        from envs import robotwin_utils
+
+        env, eval_env, train_dataset, val_dataset = robotwin_utils.make_robotwin_env_and_datasets(
+            data_path=robotwin_data_path,
+            task_name=env_name.removeprefix('robotwin-'),
+            task_config=robotwin_task_config,
+            robotwin_root=robotwin_root,
+            image_keys=robotwin_image_keys,
+            camera_names=robotwin_camera_names,
+            action_key=robotwin_action_key,
+            reward_key=robotwin_reward_key,
+            success_key=robotwin_success_key,
+            image_size=robotwin_image_size,
+            limit_episodes=robotwin_limit_episodes,
+        )
+    elif 'singletask' in env_name:
         # OGBench.
         env, train_dataset, val_dataset = ogbench.make_env_and_datasets(env_name)
         eval_env = ogbench.make_env_and_datasets(env_name, env_only=True)
@@ -143,11 +173,12 @@ def make_env_and_datasets(env_name, frame_stack=None, action_clip_eps=1e-5):
         env = FrameStackWrapper(env, frame_stack)
         eval_env = FrameStackWrapper(eval_env, frame_stack)
 
-    env.reset()
-    eval_env.reset()
+    if not env_name.startswith('robotwin'):
+        env.reset()
+        eval_env.reset()
 
-    # Clip dataset actions.
-    if action_clip_eps is not None:
+    # Clip dataset actions. RoboTwin actions are already min/max-normalized by the loader.
+    if action_clip_eps is not None and not env_name.startswith('robotwin'):
         train_dataset = train_dataset.copy(
             add_or_replace=dict(actions=np.clip(train_dataset['actions'], -1 + action_clip_eps, 1 - action_clip_eps))
         )

@@ -1,11 +1,11 @@
 import glob, tqdm, wandb, os, json, random, time, jax
 from absl import app, flags
 from ml_collections import config_flags
-from log_utils import setup_wandb, get_exp_name, get_flag_dict, CsvLogger
+from log_utils import setup_wandb, get_exp_name, get_flag_dict, CsvLogger, get_wandb_video
 
 from envs.env_utils import make_env_and_datasets
 from envs.ogbench_utils import make_ogbench_env_and_datasets
-from envs.robomimic_utils import is_robomimic_env
+# from envs.robomimic_utils import is_robomimic_env
 
 from utils.flax_utils import save_agent
 from utils.datasets import Dataset, ReplayBuffer
@@ -37,7 +37,7 @@ flags.DEFINE_integer('utd_ratio', 1, "update to data ratio")
 
 flags.DEFINE_float('discount', 0.99, 'discount factor')
 
-flags.DEFINE_integer('eval_episodes', 50, 'Number of evaluation episodes.')
+flags.DEFINE_integer('eval_episodes', 5, 'Number of evaluation episodes.')
 flags.DEFINE_integer('video_episodes', 0, 'Number of video episodes for each task.')
 flags.DEFINE_integer('video_frame_skip', 3, 'Frame skip for videos.')
 
@@ -46,6 +46,17 @@ config_flags.DEFINE_config_file('agent', 'agents/acfql.py', lock_config=False)
 flags.DEFINE_float('dataset_proportion', 1.0, "Proportion of the dataset to use")
 flags.DEFINE_integer('dataset_replace_interval', 1000, 'Dataset replace interval, used for large datasets because of memory constraints')
 flags.DEFINE_string('ogbench_dataset_dir', None, 'OGBench dataset directory')
+
+flags.DEFINE_string('robotwin_data_path', None, 'RoboTwin HDF5 file or dataset directory.')
+flags.DEFINE_string('robotwin_task_config', 'idql_lowrand', 'RoboTwin task_config YAML name.')
+flags.DEFINE_string('robotwin_root', 'RoboTwin', 'Path to the RoboTwin checkout.')
+flags.DEFINE_list('robotwin_image_keys', None, 'Optional comma-separated RoboTwin HDF5 image keys.')
+flags.DEFINE_list('robotwin_camera_names', None, 'Optional comma-separated camera name filters, e.g. head,left,right.')
+flags.DEFINE_string('robotwin_action_key', None, 'Optional RoboTwin HDF5 action key override.')
+flags.DEFINE_string('robotwin_reward_key', None, 'Optional RoboTwin HDF5 reward key override.')
+flags.DEFINE_string('robotwin_success_key', None, 'Optional RoboTwin HDF5 success key override.')
+flags.DEFINE_integer('robotwin_image_size', 128, 'Square image size for RoboTwin observations.')
+flags.DEFINE_integer('robotwin_limit_episodes', None, 'Optional cap on RoboTwin HDF5 episodes loaded.')
 
 flags.DEFINE_integer('horizon_length', 5, 'action chunking length.')
 flags.DEFINE_bool('sparse', False, "make the task sparse reward")
@@ -63,6 +74,19 @@ class LoggingHelper:
         assert prefix in self.csv_loggers, prefix
         self.csv_loggers[prefix].log(data, step=step)
         self.wandb_logger.log({f'{prefix}/{k}': v for k, v in data.items()}, step=step)
+
+
+def _flatten_scalar_info(info, prefix=''):
+    scalars = {}
+    for key, value in info.items():
+        name = f'{prefix}.{key}' if prefix else key
+        if isinstance(value, dict):
+            scalars.update(_flatten_scalar_info(value, name))
+        elif np.isscalar(value):
+            scalars[name] = value
+        elif isinstance(value, np.ndarray) and value.shape == ():
+            scalars[name] = value.item()
+    return scalars
 
 def main(_):
     exp_name = get_exp_name(FLAGS.seed)
@@ -92,7 +116,23 @@ def main(_):
             compact_dataset=False,
         )
     else:
-        env, eval_env, train_dataset, val_dataset = make_env_and_datasets(FLAGS.env_name)
+        env, eval_env, train_dataset, val_dataset = make_env_and_datasets(
+            FLAGS.env_name,
+            robotwin_data_path=FLAGS.robotwin_data_path,
+            robotwin_task_config=FLAGS.robotwin_task_config,
+            robotwin_root=FLAGS.robotwin_root,
+            robotwin_image_keys=FLAGS.robotwin_image_keys,
+            robotwin_camera_names=FLAGS.robotwin_camera_names,
+            robotwin_action_key=FLAGS.robotwin_action_key,
+            robotwin_reward_key=FLAGS.robotwin_reward_key,
+            robotwin_success_key=FLAGS.robotwin_success_key,
+            robotwin_image_size=FLAGS.robotwin_image_size,
+            robotwin_limit_episodes=FLAGS.robotwin_limit_episodes,
+        )
+
+    if hasattr(env, 'robotwin_metadata'):
+        for key, value in env.robotwin_metadata.items():
+            wandb.run.summary[f'robotwin/{key}'] = np.asarray(value).tolist()
 
     # house keeping
     random.seed(FLAGS.seed)
@@ -120,7 +160,7 @@ def main(_):
                 **{k: v[:new_size] for k, v in ds.items()}
             )
         
-        if is_robomimic_env(FLAGS.env_name):
+        if False: #is_robomimic_env(FLAGS.env_name):
             penalty_rewards = ds["rewards"] - 1.0
             ds_dict = {k: v for k, v in ds.items()}
             ds_dict["rewards"] = penalty_rewards
@@ -188,10 +228,9 @@ def main(_):
             save_agent(agent, FLAGS.save_dir, log_step)
 
         # eval
-        if i == FLAGS.offline_steps - 1 or \
-            (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0):
+        if FLAGS.eval_interval != 0 and (i == FLAGS.offline_steps or i % FLAGS.eval_interval == 0):
             # during eval, the action chunk is executed fully
-            eval_info, _, _ = evaluate(
+            eval_info, _, eval_renders = evaluate(
                 agent=agent,
                 env=eval_env,
                 action_dim=example_batch["actions"].shape[-1],
@@ -199,6 +238,8 @@ def main(_):
                 num_video_episodes=FLAGS.video_episodes,
                 video_frame_skip=FLAGS.video_frame_skip,
             )
+            if len(eval_renders) > 0:
+                eval_info['video'] = get_wandb_video(eval_renders, fps=15)
             logger.log(eval_info, "eval", step=log_step)
 
     # transition from offline to online
@@ -243,10 +284,7 @@ def main(_):
                 data["button_states"].append(np.copy(state["button_states"]))
         
         # logging useful metrics from info dict
-        env_info = {}
-        for key, value in info.items():
-            if key.startswith("distance"):
-                env_info[key] = value
+        env_info = _flatten_scalar_info(info)
         # always log this at every step
         logger.log(env_info, "env", step=log_step)
 
@@ -295,7 +333,7 @@ def main(_):
 
         if i == FLAGS.online_steps - 1 or \
             (FLAGS.eval_interval != 0 and i % FLAGS.eval_interval == 0):
-            eval_info, _, _ = evaluate(
+            eval_info, _, eval_renders = evaluate(
                 agent=agent,
                 env=eval_env,
                 action_dim=action_dim,
@@ -303,6 +341,8 @@ def main(_):
                 num_video_episodes=FLAGS.video_episodes,
                 video_frame_skip=FLAGS.video_frame_skip,
             )
+            if len(eval_renders) > 0:
+                eval_info['video'] = get_wandb_video(eval_renders, fps=15)
             logger.log(eval_info, "eval", step=log_step)
 
         # saving
